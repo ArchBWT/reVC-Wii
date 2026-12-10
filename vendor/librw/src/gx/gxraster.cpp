@@ -24,6 +24,8 @@ static void
 waitForTexture(void)
 {
 	GX_DrawDone();
+	if(++gxDrawDoneSerial == 0)
+		gxDrawDoneSerial = 1;
 	nativeTextureWaitCount++;
 }
 
@@ -56,7 +58,7 @@ destroyNativeRaster(void *object, int32 offset, int32)
 {
 	Raster *raster = (Raster*)object;
 	GxRaster *nativeRaster = PLUGINOFFSET(GxRaster, raster, offset);
-	if(nativeRaster->nativeUsed)
+	if(nativeRaster->nativeUsed == gxDrawDoneSerial)
 		waitForTexture();
 	if(raster->platform == PLATFORM_GX){
 		evictRaster(raster);
@@ -196,6 +198,25 @@ downsampleRgbaInPlace(uint8 *pixels, int32 width, int32 height,
 	int32 destinationStride = newWidth*4;
 
 	if(!hasAlpha){
+		if(samplesX == 2 && samplesY == 2){
+			for(int32 y = 0; y < newHeight; y++){
+				uint8 *destination = pixels + y*destinationStride;
+				const uint8 *row0 = pixels + (y*2)*sourceStride;
+				const uint8 *row1 = row0 + sourceStride;
+				for(int32 x = 0; x < newWidth; x++){
+					const uint8 *p00 = row0 + x*8;
+					const uint8 *p01 = p00 + 4;
+					const uint8 *p10 = row1 + x*8;
+					const uint8 *p11 = p10 + 4;
+					destination[0] = (uint8)((uint32(p00[0]) + p01[0] + p10[0] + p11[0] + 2) >> 2);
+					destination[1] = (uint8)((uint32(p00[1]) + p01[1] + p10[1] + p11[1] + 2) >> 2);
+					destination[2] = (uint8)((uint32(p00[2]) + p01[2] + p10[2] + p11[2] + 2) >> 2);
+					destination[3] = 255;
+					destination += 4;
+				}
+			}
+			return;
+		}
 		for(int32 y = 0; y < newHeight; y++){
 			uint8 *destination = pixels + y*destinationStride;
 			for(int32 x = 0; x < newWidth; x++){
@@ -218,6 +239,40 @@ downsampleRgbaInPlace(uint8 *pixels, int32 width, int32 height,
 				destination[1] = green/count;
 				destination[2] = blue/count;
 				destination[3] = 255;
+				destination += 4;
+			}
+		}
+		return;
+	}
+
+	if(samplesX == 2 && samplesY == 2){
+		for(int32 y = 0; y < newHeight; y++){
+			uint8 *destination = pixels + y*destinationStride;
+			const uint8 *row0 = pixels + (y*2)*sourceStride;
+			const uint8 *row1 = row0 + sourceStride;
+			for(int32 x = 0; x < newWidth; x++){
+				const uint8 *p00 = row0 + x*8;
+				const uint8 *p01 = p00 + 4;
+				const uint8 *p10 = row1 + x*8;
+				const uint8 *p11 = p10 + 4;
+				uint32 a00 = p00[3], a01 = p01[3], a10 = p10[3], a11 = p11[3];
+				uint32 alpha = a00 + a01 + a10 + a11;
+				if(alpha == 255*4){
+					destination[0] = (uint8)((uint32(p00[0]) + p01[0] + p10[0] + p11[0] + 2) >> 2);
+					destination[1] = (uint8)((uint32(p00[1]) + p01[1] + p10[1] + p11[1] + 2) >> 2);
+					destination[2] = (uint8)((uint32(p00[2]) + p01[2] + p10[2] + p11[2] + 2) >> 2);
+					destination[3] = 255;
+				}else if(alpha == 0){
+					destination[0] = destination[1] = destination[2] = destination[3] = 0;
+				}else{
+					uint32 wr = p00[0]*a00 + p01[0]*a01 + p10[0]*a10 + p11[0]*a11;
+					uint32 wg = p00[1]*a00 + p01[1]*a01 + p10[1]*a10 + p11[1]*a11;
+					uint32 wb = p00[2]*a00 + p01[2]*a01 + p10[2]*a10 + p11[2]*a11;
+					destination[0] = (uint8)(wr / alpha);
+					destination[1] = (uint8)(wg / alpha);
+					destination[2] = (uint8)(wb / alpha);
+					destination[3] = (uint8)((alpha + 2) >> 2);
+				}
 				destination += 4;
 			}
 		}
@@ -294,7 +349,7 @@ prepareTextureUpload(Raster *raster, int32 level, TextureUpload *upload)
 			       nativeRaster->nativeSize);
 	}
 
-	if(!upload->grew && nativeRaster->nativeUsed)
+	if(!upload->grew && nativeRaster->nativeUsed == gxDrawDoneSerial)
 		waitForTexture();
 	upload->offset = gxTextureLevelOffset(raster->originalWidth,
 		raster->originalHeight, nativeRaster->nativeFormat, level);
@@ -313,7 +368,7 @@ finishTextureUpload(Raster *raster, int32 level, TextureUpload *upload)
 	DCStoreRange(storeWholeChain ? upload->pixels :
 	             upload->pixels + upload->offset, storeSize);
 
-	if(upload->grew && nativeRaster->nativeUsed)
+	if(upload->grew && nativeRaster->nativeUsed == gxDrawDoneSerial)
 		waitForTexture();
 	if(upload->grew){
 		nativeTextureMemory += upload->requiredSize - nativeRaster->nativeSize;
@@ -355,7 +410,41 @@ uploadTexture(Raster *raster, int32 level)
 }
 
 bool32
-rasterSetFromImageWithMipmaps(Raster *raster, Image *image)
+rasterReserveLevels(Raster *raster, int32 numLevels, uint8 formatOverride)
+{
+	if(raster == nil || numLevels <= 1)
+		return 1;
+	GxRaster *nativeRaster = GETGXRASTEREXT(raster);
+	if(formatOverride != 0)
+		nativeRaster->nativeFormat = formatOverride;
+	int32 maxLevels = Raster::calculateNumLevels(raster->originalWidth,
+	                                            raster->originalHeight);
+	if(numLevels > maxLevels)
+		numLevels = maxLevels;
+	uint32 requiredSize = gxTextureSize(raster->originalWidth,
+		raster->originalHeight, nativeRaster->nativeFormat, numLevels);
+	if(requiredSize <= nativeRaster->nativeSize)
+		return 1;
+	uint8 *allocation = rwNewT(uint8, requiredSize + 31,
+		MEMDUR_EVENT | ID_RASTERGX);
+	if(allocation == nil)
+		return 0;
+	uint8 *pixels = alignTexture(allocation);
+	memset(pixels, 0, requiredSize);
+	if(nativeRaster->nativePixels)
+		memcpy(pixels, nativeRaster->nativePixels, nativeRaster->nativeSize);
+	if(nativeRaster->nativeUsed == gxDrawDoneSerial)
+		waitForTexture();
+	nativeTextureMemory += requiredSize - nativeRaster->nativeSize;
+	rwFree(nativeRaster->nativeAllocation);
+	nativeRaster->nativeAllocation = allocation;
+	nativeRaster->nativePixels = pixels;
+	nativeRaster->nativeSize = requiredSize;
+	return 1;
+}
+
+bool32
+rasterSetFromImageWithMipmaps(Raster *raster, Image *image, bool32 mutateImage, int32 knownAlpha)
 {
 	if(image->bpp != 3 && image->bpp != 4)
 		return 0;
@@ -364,29 +453,42 @@ rasterSetFromImageWithMipmaps(Raster *raster, Image *image)
 		return 0;
 
 	int32 numLevels = Raster::calculateNumLevels(image->width, image->height);
+	// Cap runtime software mip generation to 3 levels (base, 1/2, 1/4) to avoid
+	// multi-millisecond CPU stalls while driving, while eliminating distant shimmer.
+	if(numLevels > 3)
+		numLevels = 3;
 	if(numLevels <= 1)
 		return rasterSetLevelFromImage(raster, image, 0);
 
-	uint32 rgbaSize = uint32(image->width)*uint32(image->height)*4;
-	uint8 *rgba = rwNewT(uint8, rgbaSize, MEMDUR_FUNCTION | ID_RASTERGX);
-	if(rgba == nil)
-		return 0;
-	copyImageToRgba(image, rgba);
+	bool32 inPlace = mutateImage && image->bpp == 4 && image->stride == image->width*4;
+	uint8 *rgba = nil;
+	if(inPlace){
+		rgba = image->pixels;
+	}else{
+		uint32 rgbaSize = uint32(image->width)*uint32(image->height)*4;
+		rgba = rwNewT(uint8, rgbaSize, MEMDUR_FUNCTION | ID_RASTERGX);
+		if(rgba == nil)
+			return 0;
+		copyImageToRgba(image, rgba);
+	}
 
 	GxRaster *nativeRaster = GETGXRASTEREXT(raster);
 	if(nativeRaster->nativeFormat == GX_TF_CMPR){
-		rwFree(rgba);
+		if(!inPlace)
+			rwFree(rgba);
 		return 0;
 	}
 	TextureUpload upload;
 	if(!prepareTextureUpload(raster, numLevels - 1, &upload)){
-		rwFree(rgba);
+		if(!inPlace)
+			rwFree(rgba);
 		return 0;
 	}
 	upload.wholeChain = 1;
 
 	bool32 hasAlpha = nativeRaster->nativeFormat != GX_TF_RGB565 &&
-		pixelsHaveAlpha(rgba, image->width, image->height, image->width*4);
+		(knownAlpha >= 0 ? (bool32)knownAlpha :
+		 pixelsHaveAlpha(rgba, image->width, image->height, image->width*4));
 	int32 width = image->width;
 	int32 height = image->height;
 	for(int32 level = 0; level < numLevels; level++){
@@ -405,7 +507,8 @@ rasterSetFromImageWithMipmaps(Raster *raster, Image *image)
 
 	nativeRaster->hasAlpha = hasAlpha;
 	finishTextureUpload(raster, numLevels - 1, &upload);
-	rwFree(rgba);
+	if(!inPlace)
+		rwFree(rgba);
 	return 1;
 }
 

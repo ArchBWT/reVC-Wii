@@ -412,6 +412,9 @@ enum Config {
 #		define INVERT_LOOK_FOR_PAD // enable the hidden option
 #		define PED_CAR_DENSITY_SLIDERS
 #	endif
+#	ifdef NINTENDO_WII
+#		undef MULTISAMPLING
+#	endif
 #endif
 
 // Script

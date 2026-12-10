@@ -186,6 +186,7 @@ extern uint32 nativeDisplayListMemory;
 extern uint32 nativeDisplayListBuildCount;
 extern uint32 nativeDisplayListCallCount;
 extern uint32 nativeDisplayListFallbackCount;
+extern uint32 gxDrawDoneSerial;
 
 // Single texture stage shared by the atomic and immediate-mode paths. It
 // caches what is bound so they do not reprogram the texture unit per draw.
@@ -218,7 +219,7 @@ struct GxRaster
 	uint32 nativeSize;
 	uint8 nativeFormat;
 	bool32 nativeReady;
-	bool32 nativeUsed;
+	uint32 nativeUsed;
 	bool32 hasAlpha;
 #ifdef RW_GX
 	GXTexObj nativeTexture;
@@ -254,8 +255,9 @@ void registerNativeRaster(void);
 Raster *rasterCreate(Raster *raster);
 uint8 *rasterLock(Raster *raster, int32 level, int32 lockMode);
 void rasterUnlock(Raster *raster, int32 level);
+bool32 rasterReserveLevels(Raster *raster, int32 numLevels, uint8 formatOverride);
 bool32 rasterSetLevelFromImage(Raster *raster, Image *image, int32 level);
-bool32 rasterSetFromImageWithMipmaps(Raster *raster, Image *image);
+bool32 rasterSetFromImageWithMipmaps(Raster *raster, Image *image, bool32 mutateImage = 0, int32 knownAlpha = -1);
 bool32 rasterSetLevelFromDxt1(Raster *raster, const uint8 *pixels,
 	uint32 dataSize, int32 level);
 uint8 *rasterLockPalette(Raster *raster, int32 lockMode);

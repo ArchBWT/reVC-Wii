@@ -46,6 +46,7 @@ struct PresentationState
 
 static PresentationState presentation;
 static uint32 reusedCopyDepthClearCount;
+uint32 gxDrawDoneSerial = 1;
 
 struct TextureStageState
 {
@@ -176,7 +177,7 @@ bindRaster(Raster *raster)
 	renderState.textureAlpha = nativeRaster->hasAlpha;
 	updateNativeAlphaState();
 	if(nativeRaster->nativeReady)
-		nativeRaster->nativeUsed = 1;
+		nativeRaster->nativeUsed = gxDrawDoneSerial;
 }
 
 void
@@ -439,6 +440,8 @@ showRaster(Raster *raster, uint32 flags)
 	prepareNativeDisplayCopy();
 	GX_CopyDisp(frameBuffer, GX_TRUE);
 	GX_DrawDone();
+	if(++gxDrawDoneSerial == 0)
+		gxDrawDoneSerial = 1;
 	// The copy uses a deliberately forced Z state.  Keep the cached RenderWare
 	// state authoritative when the next camera or draw begins.
 	invalidateNativeRenderState();

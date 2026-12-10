@@ -138,19 +138,49 @@ decodePixels(Image *image, const uint8 *data, uint32 dataSize,
 	return 1;
 }
 
+static bool32
+paletteHasAlpha(const uint8 *palette, int32 entries)
+{
+	for(int32 i = 0; i < entries; i++)
+		if(palette[i*4 + 3] != 255)
+			return 1;
+	return 0;
+}
+
 // GX stores a 32 bit texel in twice the memory of a 16 bit one, and Vice
 // City's texture set does not fit twice.  RGB5A3 covers opaque and blended
 // texels alike, and RGB565 halves it again for the images that never blend,
 // which is most of the world.
 static int32
-chooseRasterFormat(const Image *image)
+chooseRasterFormat(const Image *image, uint32 sourceFormat, const uint8 *palette,
+	int32 compression, bool32 *outHasAlpha)
 {
+	if(compression == 0){
+		if(sourceFormat & Raster::PAL4){
+			bool32 a = paletteHasAlpha(palette, 16);
+			*outHasAlpha = a;
+			return a ? Raster::C1555 : Raster::C565;
+		}
+		if(sourceFormat & Raster::PAL8){
+			bool32 a = paletteHasAlpha(palette, 256);
+			*outHasAlpha = a;
+			return a ? Raster::C1555 : Raster::C565;
+		}
+		if((sourceFormat & 0xF00) == Raster::C888 ||
+		   (sourceFormat & 0xF00) == Raster::C565){
+			*outHasAlpha = 0;
+			return Raster::C565;
+		}
+	}
 	for(int32 y = 0; y < image->height; y++){
 		const uint8 *row = image->pixels + y*image->stride;
 		for(int32 x = 0; x < image->width; x++)
-			if(row[x*4 + 3] != 255)
+			if(row[x*4 + 3] != 255){
+				*outHasAlpha = 1;
 				return Raster::C1555;
+			}
 	}
+	*outHasAlpha = 0;
 	return Raster::C565;
 }
 
@@ -260,6 +290,15 @@ readDxt1Texture(Stream *stream, uint32 filterAddressing,
 	if(data){
 		raster = Raster::create(width, height, 32,
 			gxFormat | (type == Raster::NORMAL ? Raster::TEXTURE : type));
+		if(raster && numLevels > 1){
+			int32 validDxtLevels = 1;
+			for(int32 lv = 1; lv < numLevels; lv++){
+				if((width >> lv) < 1 || (height >> lv) < 1)
+					break;
+				validDxtLevels++;
+			}
+			rasterReserveLevels(raster, validDxtLevels, GX_TF_CMPR);
+		}
 	}
 	bool32 uploaded = raster != nil &&
 		rasterSetLevelFromDxt1(raster, data, dataSize, 0);
@@ -341,15 +380,18 @@ readNativeTextureD3D8(Stream *stream)
 	}
 
 	GX_NATIVE_TRACE("WII GX native: raster create begin\n");
-	int32 gxFormat = chooseRasterFormat(image);
+	bool32 imageHasAlpha = 0;
+	int32 gxFormat = chooseRasterFormat(image, format, palette, compression, &imageHasAlpha);
 	Raster *raster = Raster::create(width, height, 32,
 		gxFormat | (type == Raster::NORMAL ? Raster::TEXTURE : type));
 	GX_NATIVE_TRACE("WII GX native: raster create result=%p format=0x%x upload begin\n",
 	                raster, gxFormat);
 	bool32 autoMipmaps = shouldGenerateNativeMipmaps(width, height,
 	                                                numLevels, compression);
+	if(raster && !autoMipmaps && numLevels > 1)
+		rasterReserveLevels(raster, numLevels, 0);
 	bool32 uploaded = raster != nil &&
-		(autoMipmaps ? rasterSetFromImageWithMipmaps(raster, image) :
+		(autoMipmaps ? rasterSetFromImageWithMipmaps(raster, image, 1, imageHasAlpha) :
 		 raster->setFromImage(image) != nil);
 	if(autoMipmaps && uploaded){
 		filterAddressing = enableNativeMipmapFilter(filterAddressing);

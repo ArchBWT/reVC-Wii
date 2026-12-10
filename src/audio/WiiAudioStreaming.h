@@ -39,8 +39,13 @@ public:
 	                       uint32_t musicVolume,
 	                       uint32_t musicFadeVolume);
 	void Service();
+	void RunWorker();
+	void WakeWorker();
 
 private:
+	static void *WorkerThreadEntry(void *arg);
+	void StartWorker();
+	void StopWorker();
 	bool Open(uint32_t stream, tTrack track);
 	void ApplyVolume(uint32_t stream, uint32_t effectsVolume,
 	                 uint32_t effectsFadeVolume, uint32_t musicVolume,

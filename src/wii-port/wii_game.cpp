@@ -47,6 +47,8 @@ constexpr const char *kInstallDirectories[] = {
 GXRModeObj *s_renderMode;
 void *s_frameBuffers[2];
 char s_installDirectory[128] = "sd:/apps/reVC";
+RwChar s_videoModeName[32] = "640x480";
+RwChar *s_videoModeList[1] = { s_videoModeName };
 
 void
 onVerticalRetrace(u32)
@@ -129,6 +131,9 @@ initializeVideo()
 {
 	VIDEO_Init();
 	s_renderMode = VIDEO_GetPreferredMode(nullptr);
+	std::snprintf(s_videoModeName, sizeof(s_videoModeName), "%ux%u",
+	              (unsigned)s_renderMode->fbWidth,
+	              (unsigned)s_renderMode->efbHeight);
 	for(void *&frameBuffer : s_frameBuffers){
 		frameBuffer = MEM_K0_TO_K1(SYS_AllocateFramebuffer(s_renderMode));
 		if(frameBuffer == nullptr)
@@ -295,7 +300,56 @@ void psTerminate(void) {}
 void
 psCameraShowRaster(RwCamera *camera)
 {
-	RwCameraShowRaster(camera, nullptr, rwRASTERFLIPWAITVSYNC);
+	static int32 s_lastPresentRetrace = 0;
+	static double s_lastPresentMs = 0.0;
+	static bool s_pacingReady = false;
+
+#ifdef LEGACY_MENU_OPTIONS
+	const bool waitVSync = FrontEndMenuManager.m_PrefsVsync || FrontEndMenuManager.m_bMenuActive;
+#else
+	const bool waitVSync = FrontEndMenuManager.m_PrefsFrameLimiter || FrontEndMenuManager.m_bMenuActive;
+#endif
+
+	// Flip XFB immediately after GX_DrawDone() without waiting inside librw, then
+	// perform a single unified retrace wait here so the next frame's CGame::Process()
+	// gets the full 33.33 ms 30-FPS frame budget starting right at VSync.
+	RwCameraShowRaster(camera, nullptr, rwRASTERFLIPDONTWAIT);
+
+	const bool limit30 = gGameState == GS_PLAYING_GAME &&
+		FrontEndMenuManager.m_PrefsFrameLimiter &&
+		!FrontEndMenuManager.m_bMenuActive;
+
+	if(limit30){
+		const bool isPal50 = s_renderMode != nullptr && ((s_renderMode->viTVMode >> 2) == VI_PAL);
+		if(!s_pacingReady){
+			if(waitVSync)
+				VIDEO_WaitVSync();
+			s_lastPresentRetrace = frameCount;
+			s_lastPresentMs = psTimer();
+			s_pacingReady = true;
+		}else if(!isPal50){
+			while((int32)(frameCount - s_lastPresentRetrace) < 2)
+				VIDEO_WaitVSync();
+			s_lastPresentRetrace = frameCount;
+			s_lastPresentMs = psTimer();
+		}else{
+			if(waitVSync)
+				VIDEO_WaitVSync();
+			const double targetMs = 1000.0 / (double)RsGlobal.maxFPS;
+			while((psTimer() - s_lastPresentMs) < targetMs)
+				LWP_YieldThread();
+			s_lastPresentRetrace = frameCount;
+			s_lastPresentMs = psTimer();
+		}
+	}else{
+		if(waitVSync)
+			VIDEO_WaitVSync();
+		else
+			LWP_YieldThread();
+		s_lastPresentRetrace = frameCount;
+		s_lastPresentMs = psTimer();
+		s_pacingReady = false;
+	}
 }
 
 RwBool
@@ -327,7 +381,7 @@ void _InputInitialiseJoys() {}
 void InitialiseLanguage() {}
 void _psSelectScreenVM(RwInt32) {}
 RwBool _psSetVideoMode(RwInt32, RwInt32) { return TRUE; }
-RwChar **_psGetVideoModeList() { return nullptr; }
+RwChar **_psGetVideoModeList() { return s_videoModeList; }
 RwInt32 _psGetNumVideModes() { return 1; }
 
 void
@@ -400,7 +454,7 @@ main(int argc, char **argv)
 		WiiTraceReport("WII game boot: video=failed\n");
 		haltBoot("video");
 	}
-	if(!fatInitDefault())
+	if(!fatInit(128, true) && !fatInitDefault())
 		haltBoot("storage mount");
 
 	char launchPath[128];
@@ -441,6 +495,10 @@ main(int argc, char **argv)
 	}
 
 	WiiTraceReport("WII game boot: RenderWare initialized\n");
+	FrontEndMenuManager.LoadSettings();
+#ifdef LOAD_INI_SETTINGS
+	SaveINISettings();
+#endif
 	WiiTraceReport("WII game boot: InitialiseOnceAfterRW\n");
 	if(!CGame::InitialiseOnceAfterRW())
 		haltBoot("InitialiseOnceAfterRW");
@@ -519,6 +577,9 @@ main(int argc, char **argv)
 	}
 
 	WiiTraceReport("WII game boot: exiting\n");
+#ifdef LOAD_INI_SETTINGS
+	SaveINISettings();
+#endif
 	WiiTraceCloseLog();
 	return 0;
 }

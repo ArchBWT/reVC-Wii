@@ -149,6 +149,37 @@ char *trim(char *s) {
 
 FILE* _fcaseopen(char const* filename, char const* mode)
 {
+#ifdef NINTENDO_WII
+    if (!filename)
+        return NULL;
+    // Wii libfat (FAT32) is already case-insensitive; normalize backslashes
+    // and trailing spaces directly without walking directories via opendir/readdir.
+    size_t len = strlen(filename);
+    while (len > 0 && isspace((unsigned char)filename[len - 1]))
+        --len;
+    bool needsFix = (len != strlen(filename));
+    if (!needsFix) {
+        for (size_t i = 0; i < len; ++i) {
+            if (filename[i] == '\\') {
+                needsFix = true;
+                break;
+            }
+        }
+    }
+    if (!needsFix)
+        return fopen(filename, mode);
+    char stackBuf[PATH_MAX];
+    char* norm = (len < sizeof(stackBuf)) ? stackBuf : (char*)malloc(len + 1);
+    if (!norm)
+        return fopen(filename, mode);
+    for (size_t i = 0; i < len; ++i)
+        norm[i] = (filename[i] == '\\') ? '/' : filename[i];
+    norm[len] = '\0';
+    FILE* result = fopen(norm, mode);
+    if (norm != stackBuf)
+        free(norm);
+    return result;
+#else
     FILE* result;
     char* real = casepath(filename);
     if (!real)
@@ -158,6 +189,7 @@ FILE* _fcaseopen(char const* filename, char const* mode)
         free(real);
     }
     return result;
+#endif
 }
 
 int _caserename(const char *old_filename, const char *new_filename)
@@ -187,6 +219,31 @@ int _caserename(const char *old_filename, const char *new_filename)
 // Returned string should freed manually (if exists)
 char* casepath(char const* path, bool checkPathFirst)
 {
+#ifdef NINTENDO_WII
+    if (!path)
+        return nil;
+    size_t origLen = strlen(path);
+    size_t len = origLen;
+    while (len > 0 && isspace((unsigned char)path[len - 1]))
+        --len;
+    bool hasBackslash = false;
+    for (size_t i = 0; i < len; ++i) {
+        if (path[i] == '\\') {
+            hasBackslash = true;
+            break;
+        }
+    }
+    if (checkPathFirst && !hasBackslash && len == origLen && access(path, F_OK) != -1) {
+        return nil;
+    }
+    char* out = (char*)malloc(len + 1);
+    if (!out)
+        return nil;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = (path[i] == '\\') ? '/' : path[i];
+    out[len] = '\0';
+    return out;
+#else
     if (checkPathFirst && access(path, F_OK) != -1) {
         // File path is correct
         return nil;
@@ -311,6 +368,7 @@ char* casepath(char const* path, bool checkPathFirst)
         debug("\n\ncasepath: Corrected path length is longer then original+2:\n\tOriginal: %s (%zu chars)\n\tCorrected: %s (%zu chars)\n\n", path, l, out, rl);
     }
     return out;
+#endif
 }
 #endif
 

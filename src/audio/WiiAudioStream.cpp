@@ -17,10 +17,10 @@
 #endif
 
 WiiAudioStream::WiiAudioStream()
-	 : m_decoder(0), m_voice(-1), m_fillIndex(0), m_queueIndex(0),
+	 : m_mutex(LWP_MUTEX_NULL), m_decoder(0), m_voice(-1), m_fillIndex(0), m_queueIndex(0),
 	m_leftVolume(200), m_rightVolume(200), m_startPosition(0),
-	m_timerOffset(0), m_decodedBuffers(0), m_queuedBuffers(0),
-	m_restartCount(0), m_loop(false), m_decoderEnded(false),
+	m_timerOffset(0), m_cachedLength(0), m_decodedBuffers(0), m_queuedBuffers(0),
+	m_restartCount(0), m_isOpen(false), m_loop(false), m_decoderEnded(false),
 	m_prepared(false), m_playing(false), m_paused(false),
 	m_voiceStarted(false), m_finishLogged(false)
 {
@@ -36,6 +36,10 @@ bool
 WiiAudioStream::Initialise(int32_t voice)
 {
 	Shutdown();
+	if(LWP_MutexInit(&m_mutex, false) < 0){
+		m_mutex = LWP_MUTEX_NULL;
+		return false;
+	}
 	m_voice = voice;
 	for(uint32_t i = 0; i < BufferCount; i++){
 		m_buffers[i].data = (uint8_t*)memalign(32, BufferCapacity);
@@ -65,6 +69,10 @@ WiiAudioStream::Shutdown()
 		m_buffers[i].size = 0;
 		m_buffers[i].state = BUFFER_FREE;
 	}
+	if(m_mutex != LWP_MUTEX_NULL){
+		LWP_MutexDestroy(m_mutex);
+		m_mutex = LWP_MUTEX_NULL;
+	}
 	m_voice = -1;
 }
 
@@ -86,17 +94,25 @@ WiiAudioStream::Open(const char *path)
 		delete decoder;
 		return false;
 	}
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
 	m_decoder = decoder;
+	m_cachedLength = decoder->GetLength();
+	m_isOpen = true;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
 	WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAM %d] open ready rate=%u channels=%u "
-	       "length=%ums endian=%s\n", m_voice, m_decoder->GetSampleRate(),
-	       m_decoder->GetChannels(), m_decoder->GetLength(),
-	       m_decoder->GetByteOrder() == WII_PCM_LITTLE_ENDIAN ? "LE" : "BE");
+	       "length=%ums endian=%s\n", m_voice, decoder->GetSampleRate(),
+	       decoder->GetChannels(), m_cachedLength,
+	       decoder->GetByteOrder() == WII_PCM_LITTLE_ENDIAN ? "LE" : "BE");
 	return true;
 }
 
 void
 WiiAudioStream::Close()
 {
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
 	if(m_decoder != 0 && (m_prepared || m_playing))
 		WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAM %d] close playing=%s prepared=%s "
 		       "position=%ums decoded=%u queued=%u restarts=%u\n", m_voice,
@@ -107,6 +123,8 @@ WiiAudioStream::Close()
 		ASND_StopVoice(m_voice);
 	delete m_decoder;
 	m_decoder = 0;
+	m_isOpen = false;
+	m_cachedLength = 0;
 	ResetBuffers();
 	m_startPosition = 0;
 	m_timerOffset = 0;
@@ -119,12 +137,18 @@ WiiAudioStream::Close()
 	m_paused = false;
 	m_voiceStarted = false;
 	m_finishLogged = false;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
 }
 
 bool
 WiiAudioStream::Prepare(uint32_t milliseconds)
 {
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
 	if(m_decoder == 0 || m_voice < 0){
+		if(m_mutex != LWP_MUTEX_NULL)
+			LWP_MutexUnlock(m_mutex);
 		wiiLog("[WII][AUDIO][STREAM %d] prepare rejected decoder=%p "
 		       "position=%ums\n", m_voice, (void*)m_decoder, milliseconds);
 		return false;
@@ -132,9 +156,11 @@ WiiAudioStream::Prepare(uint32_t milliseconds)
 	ASND_StopVoice(m_voice);
 	ResetBuffers();
 	if(!m_decoder->Seek(milliseconds)){
+		uint32_t len = m_decoder->GetLength();
+		if(m_mutex != LWP_MUTEX_NULL)
+			LWP_MutexUnlock(m_mutex);
 		wiiLog("[WII][AUDIO][STREAM %d] seek failed position=%ums "
-		       "length=%ums\n", m_voice, milliseconds,
-		       m_decoder->GetLength());
+		       "length=%ums\n", m_voice, milliseconds, len);
 		return false;
 	}
 	m_startPosition = milliseconds;
@@ -148,26 +174,27 @@ WiiAudioStream::Prepare(uint32_t milliseconds)
 	m_paused = false;
 	m_voiceStarted = false;
 	m_finishLogged = false;
-	FillAvailableBuffers(2);
+	// Decode only 1 small buffer synchronously so voice playback starts right away,
+	// and let the background LWP audio worker prefill the remaining 7 buffers asynchronously.
+	FillAvailableBuffers(1);
 	m_prepared = m_buffers[m_queueIndex].state == BUFFER_READY;
-	uint32_t ready = 0;
-	uint32_t bytes = 0;
-	for(uint32_t i = 0; i < BufferCount; i++){
-		if(m_buffers[i].state == BUFFER_READY)
-			ready++;
-		bytes += m_buffers[i].size;
-	}
-	WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAM %d] prepare position=%ums ready=%u "
-	       "bytes=%u decoderEnded=%s result=%s\n", m_voice, milliseconds,
-	       ready, bytes, m_decoderEnded ? "yes" : "no",
-	       m_prepared ? "ok" : "failed");
-	return m_prepared;
+	bool result = m_prepared;
+	bool needMore = result && !m_decoderEnded;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
+	if(needMore)
+		WiiAudioNotifyRefill();
+	return result;
 }
 
 bool
 WiiAudioStream::StartPrepared()
 {
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
 	if(!m_prepared || m_decoder == 0){
+		if(m_mutex != LWP_MUTEX_NULL)
+			LWP_MutexUnlock(m_mutex);
 		wiiLog("[WII][AUDIO][STREAM %d] start rejected prepared=%s "
 		       "decoder=%p\n", m_voice, m_prepared ? "yes" : "no",
 		       (void*)m_decoder);
@@ -179,8 +206,15 @@ WiiAudioStream::StartPrepared()
 	if(!BeginVoice()){
 		wiiLog("[WII][AUDIO][STREAM %d] ASND start failed\n", m_voice);
 		m_playing = false;
+		if(m_mutex != LWP_MUTEX_NULL)
+			LWP_MutexUnlock(m_mutex);
 		return false;
 	}
+	bool needMore = !m_decoderEnded;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
+	if(needMore)
+		WiiAudioNotifyRefill();
 	return true;
 }
 
@@ -189,21 +223,36 @@ WiiAudioStream::Pause(bool pause)
 {
 	if(!m_playing || m_voice < 0)
 		return;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
 	if(m_paused != pause)
 		WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAM %d] pause=%s position=%ums\n",
 		       m_voice, pause ? "yes" : "no", GetPosition());
 	m_paused = pause;
 	if(m_voiceStarted)
 		ASND_PauseVoice(m_voice, pause ? 1 : 0);
+	bool wake = !pause && m_playing && !m_decoderEnded;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
+	if(wake)
+		WiiAudioNotifyRefill();
 }
 
 void
 WiiAudioStream::Service()
 {
-	if(!m_playing || m_paused || m_decoder == 0)
+	if(!m_playing || m_paused || !m_isOpen)
 		return;
-	ReclaimPlayedBuffers();
-	FillAvailableBuffers(1);
+	// Never block the main game/render thread on background USB reads or MP3 decoding.
+	if(m_mutex == LWP_MUTEX_NULL || LWP_MutexTryLock(m_mutex) != 0)
+		return;
+	if(!m_playing || m_paused || m_decoder == 0){
+		LWP_MutexUnlock(m_mutex);
+		return;
+	}
+
+	bool reclaimed = ReclaimPlayedBuffers();
+	bool needWake = reclaimed && !m_decoderEnded;
 
 	if(!m_voiceStarted || ASND_StatusVoice(m_voice) == SND_UNUSED){
 		if(m_voiceStarted)
@@ -217,6 +266,7 @@ WiiAudioStream::Service()
 				       GetPosition());
 			if(!BeginVoice())
 				m_playing = false;
+			needWake = !m_decoderEnded;
 		}else if(m_decoderEnded){
 			m_playing = false;
 			if(!m_finishLogged){
@@ -226,18 +276,53 @@ WiiAudioStream::Service()
 				       m_queuedBuffers, m_restartCount);
 				m_finishLogged = true;
 			}
+		}else{
+			needWake = true;
 		}
+		LWP_MutexUnlock(m_mutex);
+		if(needWake)
+			WiiAudioNotifyRefill();
 		return;
 	}
 	QueueNextBuffer();
+	if(!m_decoderEnded && m_buffers[m_fillIndex].state == BUFFER_FREE)
+		needWake = true;
+	LWP_MutexUnlock(m_mutex);
+	if(needWake)
+		WiiAudioNotifyRefill();
+}
+
+bool
+WiiAudioStream::RefillOneBuffer()
+{
+	if(!m_isOpen || m_paused || (!m_playing && !m_prepared) || m_mutex == LWP_MUTEX_NULL)
+		return false;
+	LWP_MutexLock(m_mutex);
+	bool hasMore = false;
+	if(m_decoder != 0 && !m_paused && (m_playing || m_prepared) &&
+	   !m_decoderEnded && m_buffers[m_fillIndex].state == BUFFER_FREE){
+		FillAvailableBuffers(1);
+		hasMore = !m_decoderEnded && m_buffers[m_fillIndex].state == BUFFER_FREE;
+	}
+	LWP_MutexUnlock(m_mutex);
+	return hasMore;
 }
 
 void
 WiiAudioStream::SetLoop(bool loop)
 {
-	if(loop && !m_loop && m_decoderEnded)
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexLock(m_mutex);
+	bool wake = false;
+	if(loop && !m_loop && m_decoderEnded){
 		m_decoderEnded = false;
+		wake = m_playing || m_prepared;
+	}
 	m_loop = loop;
+	if(m_mutex != LWP_MUTEX_NULL)
+		LWP_MutexUnlock(m_mutex);
+	if(wake)
+		WiiAudioNotifyRefill();
 }
 
 void
@@ -274,7 +359,7 @@ WiiAudioStream::GetPosition() const
 uint32_t
 WiiAudioStream::GetLength() const
 {
-	return m_decoder == 0 ? 0 : m_decoder->GetLength();
+	return m_cachedLength;
 }
 
 void
@@ -331,19 +416,22 @@ WiiAudioStream::FillAvailableBuffers(uint32_t maxBuffers)
 	}
 }
 
-void
+bool
 WiiAudioStream::ReclaimPlayedBuffers()
 {
 	if(!m_voiceStarted)
-		return;
+		return false;
+	bool reclaimed = false;
 	for(uint32_t i = 0; i < BufferCount; i++){
 		Buffer &buffer = m_buffers[i];
 		if(buffer.state == BUFFER_QUEUED &&
 		   ASND_TestPointer(m_voice, buffer.data) <= 0){
 			buffer.size = 0;
 			buffer.state = BUFFER_FREE;
+			reclaimed = true;
 		}
 	}
+	return reclaimed;
 }
 
 bool

@@ -2,6 +2,10 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include <ogc/lwp.h>
+#include <ogc/mutex.h>
+#include <ogc/cond.h>
 
 #include "common.h"
 #include "crossplatform.h"
@@ -22,6 +26,21 @@ const char LengthCacheMagic[8] = { 'R', 'V', 'W', 'I', 'I', 'A', 'U', 'D' };
 const uint32 LengthCacheVersion = 1;
 const uint32 InvalidLength = (uint32)-1;
 
+WiiAudioStreaming *s_activeStreaming = nil;
+lwp_t s_audioWorkerThread = LWP_THREAD_NULL;
+mutex_t s_audioWorkerMutex = LWP_MUTEX_NULL;
+cond_t s_audioWorkerCond = LWP_COND_NULL;
+volatile bool s_audioWorkerQuit = false;
+volatile bool s_audioWorkerWake = false;
+uint8_t s_audioWorkerStack[32 * 1024] __attribute__((aligned(32)));
+
+}
+
+void
+WiiAudioNotifyRefill()
+{
+	if(s_activeStreaming != nil)
+		s_activeStreaming->WakeWorker();
 }
 
 WiiAudioStreaming::WiiAudioStreaming()
@@ -86,6 +105,7 @@ WiiAudioStreaming::Initialise(uint32 effectsVolume,
 		ApplyVolume(stream, effectsVolume, effectsFadeVolume,
 		            musicVolume, musicFadeVolume);
 	}
+	StartWorker();
 	WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAMING] ready\n");
 	return true;
 }
@@ -95,11 +115,114 @@ WiiAudioStreaming::Shutdown()
 {
 	if(m_decodersInitialised)
 		WII_AUDIO_TRACE_LOG("[WII][AUDIO][STREAMING] shutdown\n");
+	StopWorker();
 	for(uint32 stream = 0; stream < MAX_STREAMS; stream++)
 		m_streams[stream].Shutdown();
 	if(m_decodersInitialised){
 		TerminateWiiAudioDecoders();
 		m_decodersInitialised = false;
+	}
+}
+
+void*
+WiiAudioStreaming::WorkerThreadEntry(void *arg)
+{
+	WiiAudioStreaming *self = (WiiAudioStreaming*)arg;
+	if(self != nil)
+		self->RunWorker();
+	return nil;
+}
+
+void
+WiiAudioStreaming::StartWorker()
+{
+	StopWorker();
+	if(LWP_MutexInit(&s_audioWorkerMutex, false) < 0 ||
+	   LWP_CondInit(&s_audioWorkerCond) < 0){
+		if(s_audioWorkerCond != LWP_COND_NULL){
+			LWP_CondDestroy(s_audioWorkerCond);
+			s_audioWorkerCond = LWP_COND_NULL;
+		}
+		if(s_audioWorkerMutex != LWP_MUTEX_NULL){
+			LWP_MutexDestroy(s_audioWorkerMutex);
+			s_audioWorkerMutex = LWP_MUTEX_NULL;
+		}
+		return;
+	}
+	s_audioWorkerQuit = false;
+	s_audioWorkerWake = false;
+	s_activeStreaming = this;
+	if(LWP_CreateThread(&s_audioWorkerThread, WorkerThreadEntry, this,
+	                    s_audioWorkerStack, sizeof(s_audioWorkerStack), 66) < 0){
+		s_audioWorkerThread = LWP_THREAD_NULL;
+		s_activeStreaming = nil;
+		LWP_CondDestroy(s_audioWorkerCond);
+		s_audioWorkerCond = LWP_COND_NULL;
+		LWP_MutexDestroy(s_audioWorkerMutex);
+		s_audioWorkerMutex = LWP_MUTEX_NULL;
+	}
+}
+
+void
+WiiAudioStreaming::StopWorker()
+{
+	s_activeStreaming = nil;
+	if(s_audioWorkerMutex != LWP_MUTEX_NULL){
+		LWP_MutexLock(s_audioWorkerMutex);
+		s_audioWorkerQuit = true;
+		s_audioWorkerWake = true;
+		if(s_audioWorkerCond != LWP_COND_NULL)
+			LWP_CondBroadcast(s_audioWorkerCond);
+		LWP_MutexUnlock(s_audioWorkerMutex);
+	}
+	if(s_audioWorkerThread != LWP_THREAD_NULL){
+		LWP_JoinThread(s_audioWorkerThread, nil);
+		s_audioWorkerThread = LWP_THREAD_NULL;
+	}
+	if(s_audioWorkerCond != LWP_COND_NULL){
+		LWP_CondDestroy(s_audioWorkerCond);
+		s_audioWorkerCond = LWP_COND_NULL;
+	}
+	if(s_audioWorkerMutex != LWP_MUTEX_NULL){
+		LWP_MutexDestroy(s_audioWorkerMutex);
+		s_audioWorkerMutex = LWP_MUTEX_NULL;
+	}
+}
+
+void
+WiiAudioStreaming::WakeWorker()
+{
+	if(s_audioWorkerMutex == LWP_MUTEX_NULL)
+		return;
+	LWP_MutexLock(s_audioWorkerMutex);
+	s_audioWorkerWake = true;
+	if(s_audioWorkerCond != LWP_COND_NULL)
+		LWP_CondSignal(s_audioWorkerCond);
+	LWP_MutexUnlock(s_audioWorkerMutex);
+}
+
+void
+WiiAudioStreaming::RunWorker()
+{
+	struct timespec waitTime;
+	waitTime.tv_sec = 0;
+	waitTime.tv_nsec = 15 * 1000 * 1000; // 15 ms fallback poll
+
+	while(!s_audioWorkerQuit){
+		bool anyMore = false;
+		for(uint32 stream = 0; stream < MAX_STREAMS && !s_audioWorkerQuit; stream++){
+			if(m_streams[stream].RefillOneBuffer())
+				anyMore = true;
+		}
+		if(anyMore){
+			LWP_YieldThread();
+			continue;
+		}
+		LWP_MutexLock(s_audioWorkerMutex);
+		if(!s_audioWorkerQuit && !s_audioWorkerWake)
+			LWP_CondTimedWait(s_audioWorkerCond, s_audioWorkerMutex, &waitTime);
+		s_audioWorkerWake = false;
+		LWP_MutexUnlock(s_audioWorkerMutex);
 	}
 }
 

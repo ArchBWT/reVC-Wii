@@ -58,7 +58,11 @@ if(NINTENDO_WII)
             NINTENDO_WII RW_GX AUDIO_WII LIBRW CMAKE_BUILD USE_OUR_VERSIONING NDEBUG
             BIGENDIAN rwBIGENDIAN
         )
-        target_compile_options(${EXECUTABLE} PRIVATE -w -fshort-wchar)
+        target_compile_options(${EXECUTABLE} PRIVATE -w -fshort-wchar -O3)
+        target_link_options(${EXECUTABLE} PRIVATE -Wl,--gc-sections)
+        if(TARGET librw)
+            target_compile_options(librw PRIVATE -O3)
+        endif()
         set_target_properties(${EXECUTABLE} PROPERTIES
             C_STANDARD 11 C_EXTENSIONS ON C_STANDARD_REQUIRED ON
             CXX_STANDARD 17 CXX_EXTENSIONS ON CXX_STANDARD_REQUIRED ON

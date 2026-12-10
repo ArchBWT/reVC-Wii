@@ -32,7 +32,8 @@ const char *SampleBankDescFilename = "audio/sfx.SDT";
 const char *SampleBankDataFilename = "audio/sfx.RAW";
 const int32 FirstSfxVoice = MAX_STREAMS;
 const uint32 InvalidSample = (uint32)-1;
-const uint32 SampleCacheBudget = 6 * 1024 * 1024;
+const uint32 SampleCacheBudget = 10 * 1024 * 1024;
+const uint32 SampleDataIoBufferSize = 64 * 1024;
 const uint32 SfxTraceLimit = 20;
 const uint32 PedCommentReadChunk = 16 * 1024;
 
@@ -82,6 +83,7 @@ struct WiiPedCommentLoad
 WiiChannel channels[NUM_CHANNELS];
 WiiVoiceBuffer voiceBuffers[MAX_SND_VOICES];
 FILE *sampleDataFile;
+uint8 *sampleDataIoBuffer;
 uint32 sampleDataSize;
 uint32 sampleBankDiscStart[MAX_SFX_BANKS];
 uint32 sampleBankSize[MAX_SFX_BANKS];
@@ -137,6 +139,8 @@ closeSampleDataFile(void)
 		fclose(sampleDataFile);
 		sampleDataFile = nil;
 	}
+	free(sampleDataIoBuffer);
+	sampleDataIoBuffer = nil;
 	sampleDataSize = 0;
 }
 
@@ -976,6 +980,10 @@ cSampleManager::InitialiseSampleBanks(void)
 		fclose(descriptorFile);
 		return FALSE;
 	}
+	sampleDataIoBuffer = (uint8*)memalign(32, SampleDataIoBufferSize);
+	if(sampleDataIoBuffer != nil)
+		setvbuf(sampleDataFile, (char*)sampleDataIoBuffer, _IOFBF,
+		        SampleDataIoBufferSize);
 
 	size_t count = fread(m_aSamples, sizeof(tSample), TOTAL_AUDIO_SAMPLES,
 	                     descriptorFile);

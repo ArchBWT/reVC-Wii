@@ -197,7 +197,27 @@ CustomFrontendOptionsPopulate(void)
 #define MINI_CASE_SENSITIVE
 #include "ini.h"
 
-mINI::INIFile ini("reVC.ini");
+#ifdef NINTENDO_WII
+const char *_psGetUserFilesFolder();
+static mINI::INIFile GetIniFile()
+{
+	const char *dir = _psGetUserFilesFolder();
+	if (dir && dir[0] != '\0') {
+		std::string path(dir);
+		if (path.back() != '/' && path.back() != '\\')
+			path.push_back('/');
+		path += "reVC.ini";
+		return mINI::INIFile(path);
+	}
+	return mINI::INIFile("reVC.ini");
+}
+#else
+static mINI::INIFile& GetIniFile()
+{
+	static mINI::INIFile ini("reVC.ini");
+	return ini;
+}
+#endif
 mINI::INIStructure cfg;
 
 bool ReadIniIfExists(const char *cat, const char *key, uint32 *out)
@@ -479,12 +499,12 @@ void SaveINIControllerSettings()
 #endif
 	StoreIni("Controller", "PadButtonsInited", ControlsManager.ms_padButtonsInited);
 
-	ini.write(cfg);
+	GetIniFile().write(cfg);
 }
 
 bool LoadINISettings()
 {
-	if (!ini.read(cfg))
+	if (!GetIniFile().read(cfg))
 		return false;
 
 #ifdef IMPROVED_VIDEOMODE
@@ -495,6 +515,10 @@ bool LoadINISettings()
 	// Windowed mode is loaded below in CUSTOM_FRONTEND_OPTIONS section
 #else
 	ReadIniIfExists("Graphics", "VideoMode", &FrontEndMenuManager.m_nDisplayVideoMode);
+#endif
+#ifdef NINTENDO_WII
+	FrontEndMenuManager.m_nDisplayVideoMode = 0;
+	FrontEndMenuManager.m_nPrefsVideoMode = 0;
 #endif
 	ReadIniIfExists("Controller", "HeadBob1stPerson", &TheCamera.m_bHeadBob);
 	ReadIniIfExists("Controller", "HorizantalMouseSens", &TheCamera.m_fMouseAccelHorzntl);
@@ -682,7 +706,7 @@ void SaveINISettings()
 	}
 #endif
 
-	ini.write(cfg);
+	GetIniFile().write(cfg);
 }
 
 #endif

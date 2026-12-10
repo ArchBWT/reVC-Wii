@@ -3,8 +3,10 @@
 #ifdef AUDIO_WII
 
 #include <stdint.h>
+#include <ogc/mutex.h>
 
 class WiiAudioDecoder;
+void WiiAudioNotifyRefill();
 
 class WiiAudioStream
 {
@@ -20,10 +22,11 @@ public:
 	bool StartPrepared();
 	void Pause(bool pause);
 	void Service();
+	bool RefillOneBuffer();
 	void SetLoop(bool loop);
 	void SetVolume(uint32_t left, uint32_t right);
 
-	bool IsOpen() const { return m_decoder != 0; }
+	bool IsOpen() const { return m_isOpen; }
 	bool IsPlaying() const { return m_playing; }
 	uint32_t GetPosition() const;
 	uint32_t GetLength() const;
@@ -43,17 +46,18 @@ private:
 		BufferState state;
 	};
 
-	static const uint32_t BufferCount = 6;
-	static const uint32_t BufferCapacity = 32 * 1024;
+	static const uint32_t BufferCount = 8;
+	static const uint32_t BufferCapacity = 16 * 1024;
 
 	void ResetBuffers();
 	bool FillBuffer(Buffer &buffer);
 	void FillAvailableBuffers(uint32_t maxBuffers);
-	void ReclaimPlayedBuffers();
+	bool ReclaimPlayedBuffers();
 	bool BeginVoice();
 	void QueueNextBuffer();
 	int32_t GetAsndFormat() const;
 
+	mutex_t m_mutex;
 	WiiAudioDecoder *m_decoder;
 	Buffer m_buffers[BufferCount];
 	int32_t m_voice;
@@ -63,9 +67,11 @@ private:
 	uint32_t m_rightVolume;
 	uint32_t m_startPosition;
 	uint32_t m_timerOffset;
+	uint32_t m_cachedLength;
 	uint32_t m_decodedBuffers;
 	uint32_t m_queuedBuffers;
 	uint32_t m_restartCount;
+	bool m_isOpen;
 	bool m_loop;
 	bool m_decoderEnded;
 	bool m_prepared;

@@ -1295,13 +1295,23 @@ CMenuManager::DrawStandardMenus(bool activeScreen)
 					rightText = TheText.Get(MousePointerStateHelper.bInvertVertically ? "FEM_OFF" : "FEM_ON");
 					break;
 				case MENUACTION_SCREENRES:
-					AsciiToUnicode(_psGetVideoModeList()[m_nDisplayVideoMode], unicodeTemp);
+				{
+					RwChar **videoMods = _psGetVideoModeList();
+					RwInt32 numModes = _psGetNumVideModes();
+					if (videoMods && numModes > 0) {
+						if (m_nDisplayVideoMode < 0 || m_nDisplayVideoMode >= numModes)
+							m_nDisplayVideoMode = 0;
+						AsciiToUnicode(videoMods[m_nDisplayVideoMode] ? videoMods[m_nDisplayVideoMode] : "", unicodeTemp);
+					} else {
+						AsciiToUnicode("", unicodeTemp);
+					}
 					rightText = unicodeTemp;
 
 					if (!m_bGameNotLoaded) {
 						CFont::SetColor(CRGBA(DARKMENUOPTION_COLOR.r, DARKMENUOPTION_COLOR.g, DARKMENUOPTION_COLOR.b, FadeIn(255)));
 					}
 					break;
+				}
 				case MENUACTION_AUDIOHW:
 					if (m_nPrefsAudio3DProviderIndex == NO_AUDIO_PROVIDER)
 						rightText = TheText.Get("FEA_NAH");
@@ -5106,20 +5116,24 @@ CMenuManager::ProcessUserInput(uint8 goDown, uint8 goUp, uint8 optionSelected, u
 			case MENUACTION_SCREENRES:
 				if (m_bGameNotLoaded) {
 					RwChar** videoMods = _psGetVideoModeList();
-					if (changeAmount > 0) {
-						do {
-							++m_nDisplayVideoMode;
+					RwInt32 numModes = _psGetNumVideModes();
+					if (videoMods && numModes > 0) {
+						RwInt32 attempts = 0;
+						if (changeAmount > 0) {
+							do {
+								++m_nDisplayVideoMode;
 
-							if (m_nDisplayVideoMode >= _psGetNumVideModes())
-								m_nDisplayVideoMode = 0;
-						} while (!videoMods[m_nDisplayVideoMode]);
-					} else {
-						do {
-							--m_nDisplayVideoMode;
+								if (m_nDisplayVideoMode >= numModes)
+									m_nDisplayVideoMode = 0;
+							} while (!videoMods[m_nDisplayVideoMode] && ++attempts < numModes);
+						} else {
+							do {
+								--m_nDisplayVideoMode;
 
-							if (m_nDisplayVideoMode < 0)
-								m_nDisplayVideoMode = _psGetNumVideModes() - 1;
-						} while (!videoMods[m_nDisplayVideoMode]);
+								if (m_nDisplayVideoMode < 0)
+									m_nDisplayVideoMode = numModes - 1;
+							} while (!videoMods[m_nDisplayVideoMode] && ++attempts < numModes);
+						}
 					}
 				}
 				break;

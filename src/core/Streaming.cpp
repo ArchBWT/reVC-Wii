@@ -335,6 +335,11 @@ uint64 timeProcessingTXD;
 uint64 timeProcessingDFF;
 #endif
 
+#ifdef NINTENDO_WII
+static const int kWiiSplitTxdSectorThreshold = 32;
+static bool s_wiiFlushingChannels = false;
+#endif
+
 void
 CStreaming::Update(void)
 {
@@ -652,7 +657,11 @@ CStreaming::ConvertBufferToObject(int8 *buf, int32 streamId)
 		}
 
 		PUSH_MEMID(MEMID_STREAM_TEXUTRES);
+#ifdef NINTENDO_WII
+		if(ms_bLoadingBigModel || cdsize > kWiiSplitTxdSectorThreshold){
+#else
 		if(ms_bLoadingBigModel || cdsize > 200){
+#endif
 			success = CTxdStore::StartLoadTxd(streamId - STREAM_OFFSET_TXD, stream);
 			if(success)
 				ms_aInfoForModel[streamId].m_loadState = STREAMSTATE_STARTED;
@@ -2266,12 +2275,21 @@ CStreaming::RequestModelStream(int32 ch)
 		if(streamId < STREAM_OFFSET_TXD){
 			if (havePed && CModelInfo::GetModelInfo(streamId)->GetModelType() == MITYPE_PED ||
 			    haveBigFile && CModelInfo::GetModelInfo(streamId)->GetModelType() == MITYPE_VEHICLE ||
+#ifdef NINTENDO_WII
+			    (i > 0 && (CModelInfo::GetModelInfo(streamId)->GetModelType() == MITYPE_VEHICLE ||
+			               CModelInfo::GetModelInfo(streamId)->GetModelType() == MITYPE_PED)) ||
+#endif
 			    TxdNotLoaded(CModelInfo::GetModelInfo(streamId)->GetTxdSlot()) ||
 			    AnimNotLoaded(CModelInfo::GetModelInfo(streamId)->GetAnimFileIndex()))
 				break;
 		}else{
+#ifdef NINTENDO_WII
+			if(i > 0 && size > kWiiSplitTxdSectorThreshold)
+				break;
+#else
 			if(haveBigFile && size > 200)
 				break;
+#endif
 		}
 
 		// Now add the file
@@ -2290,14 +2308,23 @@ CStreaming::RequestModelStream(int32 ch)
 			if (CModelInfo::GetModelInfo(streamId)->GetModelType() == MITYPE_VEHICLE)
 				haveBigFile = 1;
 		}else{
+#ifdef NINTENDO_WII
+			if(size > kWiiSplitTxdSectorThreshold)
+				haveBigFile = 1;
+#else
 			if(size > 200)
 				haveBigFile = 1;
+#endif
 		}
 		ms_aInfoForModel[streamId].m_loadState = STREAMSTATE_READING;
 		ms_aInfoForModel[streamId].RemoveFromList();
 		DecrementRef(streamId);
 
 		streamId = ms_aInfoForModel[streamId].m_nextID;
+#ifdef NINTENDO_WII
+		if(haveBigFile || havePed)
+			break;
+#endif
 	}
 
 	// clear remaining slots
@@ -2366,8 +2393,25 @@ CStreaming::ProcessLoadingChannel(int32 ch)
 					ms_channel[ch].streamIds[0] = id;
 					if(i != 0)
 						ms_channel[ch].streamIds[i] = -1;
-				}else
+				}else{
 					ms_channel[ch].streamIds[i] = -1;
+#ifdef NINTENDO_WII
+					if(!s_wiiFlushingChannels && gGameState == GS_PLAYING_GAME &&
+					   ms_channel[ch].state == CHANNELSTATE_IDLE){
+						bool hasRemaining = false;
+						for(int j = i + 1; j < 4; j++){
+							if(ms_channel[ch].streamIds[j] != -1){
+								hasRemaining = true;
+								break;
+							}
+						}
+						if(hasRemaining){
+							ms_channel[ch].state = CHANNELSTATE_READING;
+							break;
+						}
+					}
+#endif
+				}
 			}
 		}
 	}
@@ -2438,8 +2482,17 @@ CStreaming::LoadRequestedModels(void)
 		if(ms_channel[currentChannel].state == CHANNELSTATE_IDLE)
 			RequestModelStream(currentChannel);
 		// Switch channel
+#ifdef NINTENDO_WII
+		bool keepCurrentForUnpack =
+			ms_channel[currentChannel].state == CHANNELSTATE_READING &&
+			CdStreamGetStatus(currentChannel) == STREAM_NONE &&
+			ms_channel[1 - currentChannel].state != CHANNELSTATE_IDLE;
+		if(ms_channel[currentChannel].state != CHANNELSTATE_STARTED && !keepCurrentForUnpack)
+			currentChannel = 1 - currentChannel;
+#else
 		if(ms_channel[currentChannel].state != CHANNELSTATE_STARTED)
 			currentChannel = 1 - currentChannel;
+#endif
 	}
 }
 
@@ -2731,6 +2784,9 @@ CStreaming::LoadModelSynchronously(int32 model)
 void
 CStreaming::FlushChannels(void)
 {
+#ifdef NINTENDO_WII
+	s_wiiFlushingChannels = true;
+#endif
 	if(ms_channel[1].state == CHANNELSTATE_STARTED)
 		ProcessLoadingChannel(1);
 
@@ -2747,6 +2803,9 @@ CStreaming::FlushChannels(void)
 	}
 	if(ms_channel[1].state == CHANNELSTATE_STARTED)
 		ProcessLoadingChannel(1);
+#ifdef NINTENDO_WII
+	s_wiiFlushingChannels = false;
+#endif
 }
 
 void
